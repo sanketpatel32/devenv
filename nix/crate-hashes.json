@@ -8,5 +8,7 @@
   "git+https://github.com/cachix/nix-bindings-rust.git?rev=bae083c5ac2a71cf6564f17e1fee4ee17a5eb51f#nix-bindings-flake@0.1.0": "02g5fgw2fy4m9hq93yysjynsyx2md2k5y5bdypgs6600kllk4xka",
   "git+https://github.com/cachix/nix-bindings-rust.git?rev=bae083c5ac2a71cf6564f17e1fee4ee17a5eb51f#nix-bindings-store@0.1.0": "02g5fgw2fy4m9hq93yysjynsyx2md2k5y5bdypgs6600kllk4xka",
   "git+https://github.com/cachix/nix-bindings-rust.git?rev=bae083c5ac2a71cf6564f17e1fee4ee17a5eb51f#nix-bindings-util@0.1.0": "02g5fgw2fy4m9hq93yysjynsyx2md2k5y5bdypgs6600kllk4xka",
-  "git+https://github.com/cachix/nix-bindings-rust.git?rev=bae083c5ac2a71cf6564f17e1fee4ee17a5eb51f#nix-cmd@0.1.0": "02g5fgw2fy4m9hq93yysjynsyx2md2k5y5bdypgs6600kllk4xka"
+  "git+https://github.com/cachix/nix-bindings-rust.git?rev=bae083c5ac2a71cf6564f17e1fee4ee17a5eb51f#nix-cmd@0.1.0": "02g5fgw2fy4m9hq93yysjynsyx2md2k5y5bdypgs6600kllk4xka",
+  "git+https://github.com/cachix/secretspec?rev=6c6961b261d933776ce0c09bdbf939805a87ac4d#secretspec-ipc@0.21.1": "1vl8yjfijm8cipyjfd1l1aqlklgpr6445la5hnl2kdhwbvlp53m3",
+  "git+https://github.com/cachix/secretspec?rev=6c6961b261d933776ce0c09bdbf939805a87ac4d#secretspec@0.21.1": "1vl8yjfijm8cipyjfd1l1aqlklgpr6445la5hnl2kdhwbvlp53m3"
 }
