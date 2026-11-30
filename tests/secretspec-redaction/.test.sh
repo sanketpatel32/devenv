@@ -12,6 +12,7 @@ expect:SPLIT=[REDACTED]
 expect:MODE=[REDACTED]
 expect:OSC=[REDACTED]
 expect:DCS=[REDACTED]
+expect:DCS-CANCELLED=[REDACTED]
 expect:REDACTION_DONE
 send:exit\n
 SCRIPT
@@ -26,5 +27,15 @@ fi
 # though its numeric parameter is also one of the secret values.
 if ! grep -aFq $'\033[?2004h' redaction.typescript; then
   echo "SecretSpec redaction corrupted the bracketed-paste control" >&2
+  exit 1
+fi
+
+if ! grep -aFq $'\033P$qm\033\\' redaction.typescript; then
+  echo "SecretSpec redaction dropped a valid terminal status query" >&2
+  exit 1
+fi
+
+if grep -aFq $'\033P$qm\030' redaction.typescript; then
+  echo "A cancelled terminal status query was forwarded to the host" >&2
   exit 1
 fi

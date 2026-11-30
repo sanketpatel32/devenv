@@ -1,7 +1,8 @@
 //! Redact PTY text using the same Ghostty stream that renders the session.
 
+use crate::escape::{MAX_STRING_PAYLOAD, SequenceEvent, route_complete_control};
 use devenv_mailbox::ShellOutputFilter;
-use libghostty_vt::terminal::{Boundary, Terminal};
+use libghostty_vt::terminal::{Boundary, StringEnd, StringIntroducer, Terminal};
 
 const STRING_END: Boundary = Boundary::OSC_END
     .union(Boundary::DCS_END)
@@ -29,9 +30,10 @@ pub(crate) struct TerminalOutputFilter {
     // Render only complete UTF-8 while matching ground text. Otherwise a
     // write split in a character would make Ghostty report non-ground.
     text: Vec<u8>,
-    // The legacy screen title (ESC k ... ST) is forwarded to the host but
-    // has no equivalent string state in Ghostty.
-    after_escape: bool,
+    control: Vec<u8>,
+    // Ghostty stops on ESC, one byte before a complete seven-bit ST.
+    awaiting_st: bool,
+    // The legacy screen title (ESC k ... ST) has no string state in Ghostty.
     screen_title: bool,
 }
 
@@ -41,60 +43,82 @@ impl TerminalOutputFilter {
             filter,
             payload: None,
             text: Vec::new(),
-            after_escape: false,
+            control: Vec::new(),
+            awaiting_st: false,
             screen_title: false,
         }
     }
 
-    /// Apply the filtered bytes to Ghostty and append the sanitized stream
-    /// for routing any host terminal controls.
+    /// Apply filtered bytes to Ghostty and emit complete controls for host routing.
     pub(crate) fn push(
         &mut self,
         terminal: &mut Terminal<'_, '_>,
         mut input: &[u8],
-        output: &mut Vec<u8>,
+        events: &mut Vec<SequenceEvent>,
     ) -> libghostty_vt::error::Result<()> {
         while let Some((&byte, _)) = input.split_first() {
+            if std::mem::take(&mut self.awaiting_st) {
+                if byte == b'\\' {
+                    terminal.vt_write(&input[..1]);
+                    append_control(&mut self.control, &input[..1]);
+                    self.finish_control(events);
+                    input = &input[1..];
+                    continue;
+                }
+                // The ESC interrupted the string and starts a new control.
+                self.start_control();
+            }
+
             let count = if byte == 0x1b {
-                self.end_region(terminal, output);
-                self.screen_title = false;
-                self.write_control(terminal, &input[..1], false, output)?;
-                self.after_escape = true;
+                self.end_region(terminal);
+                if self.screen_title {
+                    self.screen_title = false;
+                    self.awaiting_st = true;
+                    append_control(&mut self.control, &input[..1]);
+                    terminal.vt_write(&input[..1]);
+                } else {
+                    if self.payload.is_none() {
+                        self.control.clear();
+                    }
+                    self.write_control(terminal, &input[..1], false, events)?;
+                    if self.payload.is_none() && !self.awaiting_st {
+                        self.start_control();
+                    }
+                }
                 1
-            } else if std::mem::take(&mut self.after_escape) && byte == b'k' {
+            } else if self.control == b"\x1b" && byte == b'k' {
                 // Ghostty has consumed ESC. Complete it with a no-op in
-                // place of the unsupported title opener.
+                // place of the unsupported screen title opener.
                 terminal.vt_write(b"\\");
-                self.payload = None;
                 self.screen_title = true;
-                output.push(byte);
+                append_control(&mut self.control, &input[..1]);
                 1
             } else if let Some(payload) = self.payload {
-                self.push_payload(terminal, payload, input, output)?
+                self.push_payload(terminal, payload, input, events)?
             } else if self.screen_title || terminal.is_vt_ground()? {
                 let count = prefix_len(input, |b| b == 0x1b);
-                self.push_text(terminal, &input[..count], output);
+                self.push_text(terminal, &input[..count]);
                 count
             } else {
                 let count = prefix_len(input, |b| b == 0x1b);
-                self.write_control(terminal, &input[..count], true, output)?
+                self.write_control(terminal, &input[..count], true, events)?
             };
             input = &input[count..];
         }
         Ok(())
     }
 
-    pub(crate) fn end_region(&mut self, terminal: &mut Terminal<'_, '_>, output: &mut Vec<u8>) {
+    pub(crate) fn end_region(&mut self, terminal: &mut Terminal<'_, '_>) {
         self.filter.end_region(&mut self.text);
-        self.emit_text(terminal, true, output);
+        self.emit_text(terminal, true);
     }
 
-    fn push_text(&mut self, terminal: &mut Terminal<'_, '_>, input: &[u8], output: &mut Vec<u8>) {
+    fn push_text(&mut self, terminal: &mut Terminal<'_, '_>, input: &[u8]) {
         self.filter.push(input, &mut self.text);
-        self.emit_text(terminal, false, output);
+        self.emit_text(terminal, false);
     }
 
-    fn emit_text(&mut self, terminal: &mut Terminal<'_, '_>, end: bool, output: &mut Vec<u8>) {
+    fn emit_text(&mut self, terminal: &mut Terminal<'_, '_>, end: bool) {
         let keep = if !end && self.payload.is_none() && !self.screen_title {
             self.text
                 .utf8_chunks()
@@ -109,9 +133,21 @@ impl TerminalOutputFilter {
         if !self.screen_title && emitted != 0 {
             terminal.vt_write(&self.text[..emitted]);
         }
-        output.extend_from_slice(&self.text[..emitted]);
+        if self.payload.is_some() || self.screen_title {
+            append_control(&mut self.control, &self.text[..emitted]);
+        }
         self.text.copy_within(emitted.., 0);
         self.text.truncate(keep);
+    }
+
+    fn start_control(&mut self) {
+        self.control.clear();
+        self.control.push(0x1b);
+    }
+
+    fn finish_control(&mut self, events: &mut Vec<SequenceEvent>) {
+        events.extend(route_complete_control(&mut self.control));
+        self.control.clear();
     }
 
     fn write_control(
@@ -119,7 +155,7 @@ impl TerminalOutputFilter {
         terminal: &mut Terminal<'_, '_>,
         input: &[u8],
         until_ground: bool,
-        output: &mut Vec<u8>,
+        events: &mut Vec<SequenceEvent>,
     ) -> libghostty_vt::error::Result<usize> {
         let boundaries = if until_ground {
             STRING_BOUNDARIES | Boundary::GROUND
@@ -127,12 +163,26 @@ impl TerminalOutputFilter {
             STRING_BOUNDARIES
         };
         let Some(stop) = terminal.vt_write_until(input, boundaries)? else {
-            output.extend_from_slice(input);
+            append_control(&mut self.control, input);
             return Ok(input.len());
         };
 
+        append_control(&mut self.control, &input[..stop.consumed]);
+        match stop.end {
+            Some(StringEnd::StEsc) => self.awaiting_st = true,
+            Some(StringEnd::Bel) => self.finish_control(events),
+            Some(_) => self.control.clear(),
+            None if stop.reached.contains(Boundary::GROUND) => self.finish_control(events),
+            None => {}
+        }
         if stop.reached.intersects(STRING_END) {
             self.payload = None;
+        }
+        if stop.introducer == Some(StringIntroducer::C1)
+            || stop.reached.contains(Boundary::APC_START)
+        {
+            // The host routing supports seven-bit OSC and DCS only.
+            self.control.clear();
         }
         if stop.reached.contains(Boundary::OSC_START) {
             self.payload = Some(Payload::OscCommand(0));
@@ -141,7 +191,6 @@ impl TerminalOutputFilter {
         } else if stop.reached.contains(Boundary::APC_START) {
             self.payload = Some(Payload::Apc);
         }
-        output.extend_from_slice(&input[..stop.consumed]);
         Ok(stop.consumed)
     }
 
@@ -150,15 +199,15 @@ impl TerminalOutputFilter {
         terminal: &mut Terminal<'_, '_>,
         payload: Payload,
         input: &[u8],
-        output: &mut Vec<u8>,
+        events: &mut Vec<SequenceEvent>,
     ) -> libghostty_vt::error::Result<usize> {
         let byte = input[0];
         let control = |b| {
             b < 0x20 || b == 0x7f || matches!(payload, Payload::Apc) && (0x80..=0x9f).contains(&b)
         };
         if control(byte) {
-            self.end_region(terminal, output);
-            return self.write_control(terminal, &input[..1], false, output);
+            self.end_region(terminal);
+            return self.write_control(terminal, &input[..1], false, events);
         }
 
         match payload {
@@ -179,7 +228,7 @@ impl TerminalOutputFilter {
                 }
                 _ => {
                     self.payload = Some(Payload::Text);
-                    return self.push_payload(terminal, Payload::Text, input, output);
+                    return self.push_payload(terminal, Payload::Text, input, events);
                 }
             },
             Payload::DcsHeader { first_dollar } => {
@@ -194,23 +243,36 @@ impl TerminalOutputFilter {
                 });
             }
             Payload::HyperlinkParams if byte == b';' => {
-                self.end_region(terminal, output);
+                self.end_region(terminal);
                 self.payload = Some(Payload::Text);
             }
             Payload::Syntax => {
                 let count = prefix_len(input, control);
-                return self.write_control(terminal, &input[..count], false, output);
+                return self.write_control(terminal, &input[..count], false, events);
             }
             _ => {
                 let count = prefix_len(input, |b| {
                     control(b) || matches!(payload, Payload::HyperlinkParams) && b == b';'
                 });
-                self.push_text(terminal, &input[..count], output);
+                self.push_text(terminal, &input[..count]);
                 return Ok(count);
             }
         }
 
-        self.write_control(terminal, &input[..1], false, output)
+        self.write_control(terminal, &input[..1], false, events)
+    }
+}
+
+fn append_control(control: &mut Vec<u8>, bytes: &[u8]) {
+    if control.is_empty() {
+        return;
+    }
+    // Keep the existing DCS and title buffering limit. OSC can carry
+    // larger payloads, for instance clipboard data.
+    if control.starts_with(b"\x1b]") || control.len() + bytes.len() <= MAX_STRING_PAYLOAD + 2 {
+        control.extend_from_slice(bytes);
+    } else {
+        control.clear();
     }
 }
 
@@ -246,29 +308,65 @@ mod tests {
     }
 
     #[test]
-    fn ghostty_boundaries_preserve_syntax_and_redact_before_terminal_mutation() {
-        for (input, expected) in [
-            (
-                b"token\x1b[?2004h\x1b]0;token\x07\x1b]8;id=token;https://example.test/token\x1b\\\x1b]10;?\x1b\\\x1bP$qm\x1b\\\x1bP1qtoken\x1b\\\x1b_token\x1b\\token".as_slice(),
-                b"[MASKED]\x1b[?2004h\x1b]0;[MASKED]\x07\x1b]8;id=[MASKED];https://example.test/[MASKED]\x1b\\\x1b]10;?\x1b\\\x1bP$qm\x1b\\\x1bP1q[MASKED]\x1b\\\x1b_[MASKED]\x1b\\[MASKED]".as_slice(),
-            ),
-            (
-                b"\x1bkterminal token\x1b\\\x1b]0;abandoned token\x18\x1b]0;token\x1b\\token".as_slice(),
-                b"\x1bkterminal [MASKED]\x1b\\\x1b]0;abandoned [MASKED]\x18\x1b]0;[MASKED]\x1b\\[MASKED]".as_slice(),
-            ),
+    fn ghostty_frames_sanitized_host_controls_and_renders_filtered_text() {
+        let input = b"token\x1b[?2004h\x1b]0;token\x07\x1b]8;id=token;https://example.test/token\x1b\\\x1b]10;?\x1b\\\x1bP$qm\x1b\\\x1bP1qtoken\x1b\\\x1b_token\x1b\\\x1bkterminal token\x1b\\token";
+        for split in 0..=input.len() {
+            let mut vt = Terminal::new(80, 24).unwrap();
+            let mut filter = TerminalOutputFilter::new(Box::<RedactToken>::default());
+            let mut events = Vec::new();
+            filter.push(&mut vt, &input[..split], &mut events).unwrap();
+            filter.push(&mut vt, &input[split..], &mut events).unwrap();
+            filter.end_region(&mut vt);
+            // The old scanner supplies the expected event shapes for these
+            // complete, well-formed controls.
+            let expected = crate::escape::EscapeScanner::new().scan(
+                b"\x1b[?2004h\x1b]0;[MASKED]\x07\x1b]8;id=[MASKED];https://example.test/[MASKED]\x1b\\\x1b]10;?\x1b\\\x1bP$qm\x1b\\\x1bP1q[MASKED]\x1b\\\x1bkterminal [MASKED]\x1b\\",
+            );
+            assert_eq!(events, expected, "split at {split}");
+            assert_eq!(vt.title().unwrap(), b"[MASKED]");
+            assert_eq!(
+                row_plain_text(&vt, active_point(0)).trim(),
+                "[MASKED][MASKED]"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_and_cancelled_dcs_do_not_reach_the_host() {
+        for input in [
+            b"\x1bP$qtoken\x1b\\token".as_slice(),
+            b"\x1bP$\x00qtoken\x1b\\token",
+            b"\x1bP$qm\x18token\x1b\\",
+            b"\x1bP$qm\x1atoken\x1b\\",
+            b"\x1bP$qtoken\x1b[0mtoken",
         ] {
             for split in 0..=input.len() {
                 let mut vt = Terminal::new(80, 24).unwrap();
                 let mut filter = TerminalOutputFilter::new(Box::<RedactToken>::default());
-                let mut output = Vec::new();
-                filter.push(&mut vt, &input[..split], &mut output).unwrap();
-                filter.push(&mut vt, &input[split..], &mut output).unwrap();
-                filter.end_region(&mut vt, &mut output);
-                assert_eq!(output, expected, "split at {split}");
-                assert_eq!(vt.title().unwrap(), b"[MASKED]");
-                let row = row_plain_text(&vt, active_point(0));
-                assert_eq!(row.trim(), if input[0] == b't' { "[MASKED][MASKED]" } else { "[MASKED]" });
+                let mut events = Vec::new();
+                filter.push(&mut vt, &input[..split], &mut events).unwrap();
+                filter.push(&mut vt, &input[split..], &mut events).unwrap();
+                filter.end_region(&mut vt);
+                assert!(events.is_empty(), "input {input:?}, split at {split}");
+                assert_eq!(row_plain_text(&vt, active_point(0)).trim(), "[MASKED]");
             }
+        }
+    }
+
+    #[test]
+    fn interrupted_controls_resume_host_routing_at_the_next_sequence() {
+        let input = b"\x1bP$qm\x1b[?2004h\x1b[?2004\x18\x1b]0;token\x1b\\\x1b[18t\x1b[5n\x1b=";
+        let expected = crate::escape::EscapeScanner::new()
+            .scan(b"\x1b[?2004h\x1b]0;[MASKED]\x1b\\\x1b[18t\x1b[5n\x1b=");
+        for split in 0..=input.len() {
+            let mut vt = Terminal::new(80, 24).unwrap();
+            let mut filter = TerminalOutputFilter::new(Box::<RedactToken>::default());
+            let mut events = Vec::new();
+            filter.push(&mut vt, &input[..split], &mut events).unwrap();
+            filter.push(&mut vt, &input[split..], &mut events).unwrap();
+            filter.end_region(&mut vt);
+            assert_eq!(events, expected, "split at {split}");
+            assert_eq!(vt.title().unwrap(), b"[MASKED]");
         }
     }
 
@@ -290,7 +388,7 @@ mod tests {
         assert!(vt.is_vt_ground().unwrap());
         assert!(output.is_empty());
         filter.push(&mut vt, b"\x8c\xb1", &mut output).unwrap();
-        assert_eq!(output, "🌱".as_bytes());
+        assert!(output.is_empty());
         assert_eq!(row_plain_text(&vt, active_point(0)).trim(), "🌱");
     }
 }

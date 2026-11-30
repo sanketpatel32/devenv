@@ -5,7 +5,7 @@
 
 use crate::escape::EscapeScanner;
 use crate::escape_state::{
-    EscapeState, cleanup_forwarded_modes as escape_state_cleanup,
+    EscapeState, cleanup_forwarded_modes as escape_state_cleanup, dispatch_escape_events,
     process_escape_events as escape_state_process,
 };
 use crate::indicators::Indicators;
@@ -1438,39 +1438,28 @@ impl PtyOutput {
         target: PtyOutputTarget<'_>,
     ) -> io::Result<()> {
         let PtyOutputTarget { stdout, pty, size } = target;
-        let output = if let Some(filter) = &mut self.filter {
-            self.scratch.clear();
+        if let Some(filter) = &mut self.filter {
             renderer.update_vt(vt, |vt| {
                 if let Some(data) = data {
                     filter
-                        .push(vt, data, &mut self.scratch)
+                        .push(vt, data, &mut self.events)
                         .map_err(io::Error::other)?;
                 } else {
-                    filter.end_region(vt, &mut self.scratch);
+                    filter.end_region(vt);
                 }
                 Ok(())
             })?;
-            self.scratch.as_slice()
+            dispatch_escape_events(esc, stdout, pty, size, &mut self.events)?;
         } else if let Some(data) = data {
-            data
-        } else {
-            return Ok(());
-        };
-        if output.is_empty() {
-            return Ok(());
-        }
-        escape_state_process(
-            &mut self.scanner,
-            output,
-            esc,
-            stdout,
-            pty,
-            size,
-            &mut self.events,
-        )?;
-        if self.filter.is_none()
-            && let Some(data) = data
-        {
+            escape_state_process(
+                &mut self.scanner,
+                data,
+                esc,
+                stdout,
+                pty,
+                size,
+                &mut self.events,
+            )?;
             let filtered = self.vt_input_filter.filter(data, &mut self.scratch);
             renderer.feed(vt, filtered.as_bytes())?;
         }

@@ -197,6 +197,16 @@ pub fn process_escape_events(
 ) -> io::Result<()> {
     events_buf.clear();
     scanner.scan_into(data, events_buf);
+    dispatch_escape_events(esc, stdout, pty, pty_size, events_buf)
+}
+
+pub(crate) fn dispatch_escape_events(
+    esc: &mut EscapeState,
+    stdout: &mut impl Write,
+    pty: &Pty,
+    pty_size: PtySize,
+    events_buf: &mut Vec<SequenceEvent>,
+) -> io::Result<()> {
     for event in events_buf.drain(..) {
         match event {
             SequenceEvent::DecMode(event) => {

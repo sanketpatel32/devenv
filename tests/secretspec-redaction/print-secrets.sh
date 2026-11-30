@@ -16,4 +16,9 @@ printf '\033]0;%s\007' "$TEST_TOKEN"
 # Interrupted OSC/DCS controls must resume masking ordinary terminal text.
 printf '\033]10;?\033[0mOSC=%s\n' "$TEST_TOKEN"
 printf '\033P$qm\033[0mDCS=%s\n' "$TEST_TOKEN"
+# A valid status query still reaches the host, while malformed and cancelled
+# requests must never be forwarded.
+printf '\033P$qm\033\\'
+printf '\033P$q%s\033\\' "$TEST_TOKEN"
+printf '\033P$qm\030DCS-CANCELLED=%s\033\\\n' "$TEST_TOKEN"
 printf 'REDACTION_DONE\n'
