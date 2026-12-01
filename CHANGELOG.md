@@ -13,6 +13,7 @@
 
 ### Bug Fixes
 
+- Fixed interactive terminal applications such as `gh` failing inside `devenv shell` because terminal colour and cursor-position query replies could arrive out of order ([#3413](https://github.com/cachix/devenv/issues/3413)).
 - Fixed nested input overrides in `devenv.yaml` being silently ignored below the first level ([#3378](https://github.com/cachix/devenv/issues/3378)).
 - On macOS, `devenv shell` rescans watched files after FSEvents drops notifications without restarting the event stream ([#3403](https://github.com/cachix/devenv/issues/3403)).
 - Fixed a two-second TUI startup delay on terminals that do not answer keyboard capability queries, including during direnv shell activation. Interactive progress remains available for `direnv-export` and `print-dev-env` ([#3169](https://github.com/cachix/devenv/issues/3169)).
