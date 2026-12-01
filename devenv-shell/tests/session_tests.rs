@@ -279,6 +279,67 @@ async fn test_stdin_forwarded_to_pty() {
     let _ = handle.await;
 }
 
+fn hex_string(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_osc_color_reply_precedes_virtual_cpr_reply() {
+    let (io, mut stdin_ours, mut stdout_ours) = test_io();
+    let (cmd_tx, cmd_rx) = mpsc::channel(10);
+    let (event_tx, _event_rx) = mpsc::channel(10);
+
+    let session = test_session();
+    let handle = tokio::spawn(async move { session.run(cmd_rx, event_tx, io).await });
+
+    // The child probes OSC 11 and immediately uses CSI 6n as a sentinel,
+    // matching gh/termenv. It then prints the exact input order as hex.
+    // OSC 11 reply (25 bytes) + initial CPR reply (6 bytes) = 31 bytes.
+    let child = r#"bash -c 'saved=$(stty -g); stty raw -echo min 1 time 0; printf "\033]11;?\033\\"; printf "\033[6n"; IFS= read -rsn 31 -t 2 input; stty "$saved"; hex=$(printf %s "$input" | od -An -v -tx1 | tr -d " \n"); printf "ORDER%s\n" "$hex"'"#;
+    cmd_tx.send(spawn_cmd(child)).await.unwrap();
+
+    // Act as the physical terminal, but delay the colour reply long enough
+    // that an unordered implementation would deliver the local CPR first.
+    let query = b"\x1b]11;?\x1b\\";
+    let forwarded = read_until(&mut stdout_ours, query, Duration::from_secs(5));
+    assert!(
+        forwarded.windows(query.len()).any(|window| window == query),
+        "OSC query was not forwarded to the physical terminal: {:?}",
+        String::from_utf8_lossy(&forwarded)
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let osc_reply = b"\x1b]11;rgb:0000/0000/0000\x1b\\";
+    stdin_ours.write_all(osc_reply).unwrap();
+    stdin_ours.flush().unwrap();
+
+    let mut output = read_until(&mut stdout_ours, b"ORDER", Duration::from_secs(5));
+    output.extend_from_slice(&read_until(
+        &mut stdout_ours,
+        b"\x00never-present\x00",
+        Duration::from_millis(700),
+    ));
+    let marker = output
+        .windows(b"ORDER".len())
+        .rposition(|window| window == b"ORDER")
+        .expect("child did not print its input order");
+    let hex: String = output[marker + b"ORDER".len()..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_hexdigit())
+        .map(|byte| *byte as char)
+        .collect();
+
+    assert_eq!(hex.len(), 62, "unexpected probe input hex: {hex}");
+    assert_eq!(
+        hex,
+        format!("{}{}", hex_string(osc_reply), hex_string(b"\x1b[1;1R")),
+        "child saw terminal replies out of order"
+    );
+
+    drop(stdin_ours);
+    drop(cmd_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_ctrl_alt_d_toggle_pause() {
     let (io, mut stdin_ours, mut stdout_ours) = test_io();

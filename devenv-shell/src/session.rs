@@ -40,7 +40,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Read, Write};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio_util::sync::CancellationToken;
@@ -828,8 +828,37 @@ fn is_ascii_decimal(bytes: &[u8]) -> bool {
     !bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit)
 }
 
-fn flush_virtual_pty_replies(replies: &RefCell<VirtualPtyReplies>, pty: &Pty) -> io::Result<()> {
-    replies.borrow_mut().flush_to_pty(pty)
+fn flush_released_virtual_replies(esc: &mut EscapeState, pty: &Pty) -> io::Result<()> {
+    esc.query_order.expire_unanswered(Instant::now());
+    let queued = esc.query_order.drain_released_virtual_replies();
+    if queued.is_empty() {
+        return Ok(());
+    }
+    pty.write_all(&queued)?;
+    pty.flush()
+}
+
+fn flush_virtual_pty_replies(
+    replies: &RefCell<VirtualPtyReplies>,
+    esc: &mut EscapeState,
+    pty: &Pty,
+) -> io::Result<()> {
+    // A host-terminal reply or its timeout can make older virtual replies
+    // deliverable before this newly captured one. Flush those first so the
+    // child observes the same ordering as the original query sequence.
+    flush_released_virtual_replies(esc, pty)?;
+
+    let mut replies = replies.borrow_mut();
+    if replies.bytes.is_empty() {
+        return Ok(());
+    }
+    if esc.query_order.has_unanswered_queries() {
+        esc.query_order.enqueue_virtual_replies(&replies.bytes);
+        replies.bytes.clear();
+        Ok(())
+    } else {
+        replies.flush_to_pty(pty)
+    }
 }
 
 /// Differential renderer that draws VT state to a bounded terminal region.
@@ -1476,6 +1505,13 @@ enum Event {
     Resize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EventLoopTimeout {
+    Spinner,
+    Reloaded,
+    QueryReplies,
+}
+
 /// Per-render draining limit for the shared event FIFO.
 ///
 /// The initial PTY event is accounted before entering the drain loop. Events
@@ -2030,31 +2066,41 @@ impl ShellSession {
         let mut vt_input = Vec::new();
 
         loop {
-            // Use select! to handle both events and spinner animation
+            // Time-based work shares the event channel wait. Pick the nearest
+            // deadline so a physical-terminal query that never answers cannot
+            // leave locally generated replies queued indefinitely.
+            let now = Instant::now();
+            let mut timeout = if self.status_line.state().building {
+                Some((spinner_interval, EventLoopTimeout::Spinner))
+            } else {
+                self.status_line
+                    .state()
+                    .reloaded_remaining()
+                    .map(|remaining| (remaining, EventLoopTimeout::Reloaded))
+            };
+            if let Some(remaining) = esc.query_order.timeout_remaining(now)
+                && timeout.is_none_or(|(current, _)| remaining < current)
+            {
+                timeout = Some((remaining, EventLoopTimeout::QueryReplies));
+            }
+
             let event = if resize_pending {
                 resize_pending = false;
                 Some(Event::Resize)
-            } else if self.status_line.state().building {
-                match event_rx.recv_timeout(spinner_interval) {
+            } else if let Some((wait, timeout_kind)) = timeout {
+                match event_rx.recv_timeout(wait) {
                     Ok(event) => Some(event),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if self.config.show_status_line && !synchronized_output_active(vt) {
-                            queue!(stdout, terminal::BeginSynchronizedUpdate)?;
-                            self.status_line
-                                .draw(stdout, self.size.cols, self.size.rows)?;
-                            renderer.write_cursor(stdout, vt)?;
-                            queue!(stdout, terminal::EndSynchronizedUpdate)?;
-                            stdout.flush()?;
+                        match timeout_kind {
+                            EventLoopTimeout::Spinner => {}
+                            EventLoopTimeout::Reloaded => {
+                                self.status_line.state_mut().clear_reloaded();
+                            }
+                            EventLoopTimeout::QueryReplies => {
+                                flush_released_virtual_replies(&mut esc, pty)?;
+                                continue;
+                            }
                         }
-                        continue;
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
-                }
-            } else if let Some(remaining) = self.status_line.state().reloaded_remaining() {
-                match event_rx.recv_timeout(remaining) {
-                    Ok(event) => Some(event),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        self.status_line.state_mut().clear_reloaded();
                         if self.config.show_status_line && !synchronized_output_active(vt) {
                             queue!(stdout, terminal::BeginSynchronizedUpdate)?;
                             self.status_line
@@ -2081,6 +2127,7 @@ impl ShellSession {
                         &data,
                         !esc.in_alternate_screen,
                         StdinPresentation::Immediate,
+                        &mut esc,
                         StdinEventContext {
                             pty,
                             coordinator_tx,
@@ -2116,7 +2163,7 @@ impl ShellSession {
                         let filtered = vt_input_filter.filter(&data, &mut vt_input);
                         renderer.feed(vt, filtered.as_bytes())?;
                     }
-                    flush_virtual_pty_replies(virtual_pty_replies, pty)?;
+                    flush_virtual_pty_replies(virtual_pty_replies, &mut esc, pty)?;
                     return_pty_read_buffer(pty_buffer_return_tx, data);
 
                     // Bound this render batch so sustained PTY output cannot
@@ -2139,7 +2186,7 @@ impl ShellSession {
                                     let filtered = vt_input_filter.filter(&more, &mut vt_input);
                                     renderer.feed(vt, filtered.as_bytes())?;
                                 }
-                                flush_virtual_pty_replies(virtual_pty_replies, pty)?;
+                                flush_virtual_pty_replies(virtual_pty_replies, &mut esc, pty)?;
                                 return_pty_read_buffer(pty_buffer_return_tx, more);
                             }
                             Event::PtyExit(exit_code) => {
@@ -2160,6 +2207,7 @@ impl ShellSession {
                                     &stdin_data,
                                     !esc.in_alternate_screen,
                                     StdinPresentation::Deferred,
+                                    &mut esc,
                                     StdinEventContext {
                                         pty,
                                         coordinator_tx,
@@ -2362,6 +2410,7 @@ impl ShellSession {
         data: &[u8],
         local_keybindings_enabled: bool,
         presentation: StdinPresentation,
+        esc: &mut EscapeState,
         context: StdinEventContext<'_, '_, '_>,
     ) -> Result<(), SessionError> {
         let StdinEventContext {
@@ -2371,6 +2420,12 @@ impl ShellSession {
             vt,
             renderer,
         } = context;
+        // Terminal responses share the host stdin stream with user input.
+        // Observe the bytes before dispatching them so a completed physical
+        // OSC reply can release any later virtual-terminal replies in order.
+        let expired_osc_queries = esc.query_order.expire_unanswered(Instant::now());
+        let completed_osc_replies = esc.query_order.scan_stdin(data);
+
         match classify_stdin(&self.config.keybindings, data, local_keybindings_enabled) {
             StdinDisposition::TogglePause => {
                 if let Err(e) =
@@ -2417,6 +2472,9 @@ impl ShellSession {
             StdinDisposition::ForwardToPty if !data.is_empty() => {
                 pty.write_all(data)?;
                 pty.flush()?;
+                if expired_osc_queries || completed_osc_replies > 0 {
+                    flush_released_virtual_replies(esc, pty)?;
+                }
             }
             StdinDisposition::ForwardToPty => {}
         }
@@ -3867,6 +3925,21 @@ mod tests {
         replies.borrow_mut().bytes.clear();
         vt.resize(COLS + 1, ROWS, 0, 0).unwrap();
         assert!(replies.borrow().bytes.is_empty());
+    }
+
+    #[test]
+    fn virtual_query_hook_keeps_cpr_after_rejecting_osc_color_reply() {
+        let replies = RefCell::new(VirtualPtyReplies::default());
+        let mut vt = test_vt(DEFAULT_MAX_SCROLLBACK);
+        vt.on_pty_write({
+            let replies = &replies;
+            move |_term, data| replies.borrow_mut().capture(data)
+        })
+        .unwrap();
+
+        vt.vt_write(b"\x1b]11;?\x1b\\\x1b[6n");
+
+        assert_eq!(replies.borrow().bytes, b"\x1b[1;1R");
     }
 
     /// Regression test for devenv#2845: when the process-wide shutdown token is

@@ -10,6 +10,7 @@ pub mod indicators;
 pub mod keybindings;
 mod protocol;
 mod pty;
+mod query_order;
 mod session;
 mod status_line;
 mod terminal;

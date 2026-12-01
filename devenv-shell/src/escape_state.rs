@@ -7,6 +7,7 @@
 
 use crate::escape::{CLEANUP_MODES, DecModeEvent, EscapeScanner, SequenceEvent};
 use crate::pty::Pty;
+use crate::query_order::TerminalQueryOrder;
 use crate::terminal_commands::{
     ReportTextAreaSize, ResetDecMode, ResetModifyOtherKeys, SetKeypadMode,
 };
@@ -15,6 +16,7 @@ use crossterm::{Command, queue, terminal};
 use portable_pty::PtySize;
 use std::collections::BTreeSet;
 use std::io::{self, Write};
+use std::time::Instant;
 
 /// Escape-sequence state tracked across PTY output processing.
 ///
@@ -48,6 +50,9 @@ pub struct EscapeState {
     /// The application released mode 2026 in the virtual terminal, but the
     /// physical reset is held until its deferred frame has been drawn.
     deferred_synchronized_output_reset: Vec<u8>,
+    /// Ordering state for physical-terminal query replies and replies
+    /// generated locally from the virtual terminal.
+    pub(crate) query_order: TerminalQueryOrder,
 }
 
 impl EscapeState {
@@ -63,6 +68,7 @@ impl EscapeState {
             in_band_resize: false,
             dec_mode_forward_buffer: Vec::new(),
             deferred_synchronized_output_reset: Vec::new(),
+            query_order: TerminalQueryOrder::new(),
         }
     }
 
@@ -213,6 +219,8 @@ pub fn process_escape_events(
                 }
             }
             SequenceEvent::Osc(event) => {
+                esc.query_order
+                    .record_forwarded_osc(&event.raw_bytes, Instant::now());
                 stdout.write_all(&event.raw_bytes)?;
             }
             SequenceEvent::EraseDisplay { .. } => {
